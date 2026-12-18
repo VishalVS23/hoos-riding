@@ -193,7 +193,7 @@ async function uvaOptions(net, from, to, now, startDelay = 0, maxMeters = MAX_WA
       // No live time we can catch. TransLoc often has none for a bus parked at the START of its
       // route (e.g. Purple Line at Fontaine), so estimate instead of giving up: assume the worst
       // case, a full gap between buses after you reach the stop.
-      if (/pre-?\s*6\s*pm/i.test(c.route.note || '') && localHour(now) >= 18) continue;
+      if (/pre-?\s*6\s*pm/i.test(c.route.note || '') && localHour(now + startDelay * 1000) >= 18) continue;
       // Only when we're confident buses are really coming: the stop is where the route starts,
       // or TransLoc shows this route's buses coming at the get-off stop.
       const startsHere = c.path.startIndex === 0;
@@ -332,34 +332,42 @@ function typicalGap(times) {
  *   getDirectWalk(): Promise<{ seconds, estimated }>
  *   getCat(a, b, leaveAtMs?, arriveByMs?): Promise<{ options: [...] from google.getTransit, status: 'ok' | 'limit' | 'error' }>
  *   arriveByMs: optional clock time (ms) to arrive by. Then options say when to LEAVE.
+ *   leaveAtMs: optional clock time (ms) to leave at, later than now ("Leave at"). All times in the
+ *     answer are still counted from NOW (so "arrive" clocks just work); startSeconds says how far
+ *     ahead the start is, so durations = totalSeconds - startSeconds.
  */
-export async function planTrip({ from, to, routes, stops, getArrivals, getDirectWalk, getCat, arriveByMs, prefer = 'fastest' }) {
+export async function planTrip({ from, to, routes, stops, getArrivals, getDirectWalk, getCat, arriveByMs, leaveAtMs, prefer = 'fastest' }) {
   const now = Date.now();
   const net = uvaNetwork(routes, stops, getArrivals);
   if (!PREFERENCES.includes(prefer)) prefer = 'fastest';
   if (arriveByMs) return planArriveBy({ from, to, net, now, getDirectWalk, getCat, arriveByMs, prefer });
 
-  const catPromise = getCat(from, to); // ask Google for CAT while we work out the UVA options
+  // "Leave at": start this many seconds from now (a minute or less away counts as leaving now).
+  const start = leaveAtMs && leaveAtMs > now + 60_000 ? Math.round((leaveAtMs - now) / 1000) : 0;
+  const leaveAt = start ? now + start * 1000 : undefined;
+
+  const catPromise = getCat(from, to, leaveAt); // ask Google for CAT while we work out the UVA options
   // Bus times (TransLoc) for nearby stops are fetched while Google works out the walk.
-  const [walk, uvaNear] = await Promise.all([getDirectWalk(), uvaOptions(net, from, to, now, 0, MAX_WALK_TO_STOP_M)]);
-  const options = [{ type: 'walk', totalSeconds: walk.seconds, estimated: walk.estimated, polyline: walk.polyline || '' }];
+  const [walk, uvaNear] = await Promise.all([getDirectWalk(), uvaOptions(net, from, to, now, start, MAX_WALK_TO_STOP_M)]);
+  const walkArrive = start + walk.seconds; // walking: arrive this many seconds from now
+  const options = [{ type: 'walk', totalSeconds: walkArrive, estimated: walk.estimated, polyline: walk.polyline || '' }];
   const slack = prefer === 'walk' ? LESS_WALK_SLOWER_S : MAX_SLOWER_THAN_WALK_S;
-  const worthIt = (o) => o.totalSeconds <= walk.seconds + slack
-    && !(o.totalSeconds > walk.seconds - NOT_FASTER_S && sparesTooLittleWalking(o, walk.seconds));
+  const worthIt = (o) => o.totalSeconds <= walkArrive + slack
+    && !(o.totalSeconds > walkArrive - NOT_FASTER_S && sparesTooLittleWalking(o, walk.seconds));
 
   const reach = stopReach(walk.seconds);
-  const uva = reach === MAX_WALK_TO_STOP_M ? uvaNear : await uvaOptions(net, from, to, now, 0, reach); // long walk: look farther
+  const uva = reach === MAX_WALK_TO_STOP_M ? uvaNear : await uvaOptions(net, from, to, now, start, reach); // long walk: look farther
   options.push(...uva.options.filter(worthIt).slice(0, MAX_BUS_OPTIONS));
 
   // CAT (city buses, from Google's schedules), same rules.
   const cat = await catPromise;
-  const catOptions = (cat.options || []).map((o) => catOption(o, now)).filter(Boolean);
+  const catOptions = (cat.options || []).map((o) => catOption(o, now, start)).filter(Boolean);
   options.push(...bestPerKey(catOptions.filter(worthIt), (o) => o.lines.map((l) => l.name).join('>')).slice(0, MAX_BUS_OPTIONS));
 
   // UVA ↔ CAT transfers: long trips only, and only if clearly faster than everything else.
   if (metersBetween(from, to) >= TRANSFER_MIN_TRIP_M && cat.status === 'ok') {
     const bestSoFar = Math.min(...options.map((o) => o.totalSeconds));
-    const transfers = await planTransfers({ net, from, to, now, getCat });
+    const transfers = await planTransfers({ net, from, to, now, getCat, start });
     const best = transfers.sort((a, b) => a.totalSeconds - b.totalSeconds)[0];
     if (best && best.totalSeconds <= bestSoFar - TRANSFER_MUST_SAVE_S) options.push(best);
   }
@@ -370,8 +378,9 @@ export async function planTrip({ from, to, routes, stops, getArrivals, getDirect
   return {
     options: shown,
     prefer,
+    ...(start ? { leaveAt, startSeconds: start } : {}),
     catStatus: cat.status,
-    catNextAt: catNextAt(cat, shown, now),
+    catNextAt: catNextAt(cat, shown, leaveAt || now),
     noNearbyStops: uva.noNearbyStops,
     closestStops: uva.closestStops,
     busesRunning: net.running.length > 0,
@@ -383,10 +392,10 @@ export async function planTrip({ from, to, routes, stops, getArrivals, getDirect
 const stopReach = (walkSeconds) => (walkSeconds >= LONG_TRIP_WALK_S ? FAR_WALK_TO_STOP_M : MAX_WALK_TO_STOP_M);
 
 // No CAT option shown and Google's next CAT bus is over an hour away (e.g. Sundays): when it leaves.
-function catNextAt(cat, shown, now) {
+function catNextAt(cat, shown, startMs) {
   if (cat.status !== 'ok' || shown.some((o) => o.type === 'cat' || o.type === 'transfer')) return undefined;
   const next = Math.min(...(cat.options || []).map((o) => o.departAt).filter(Number.isFinite));
-  return Number.isFinite(next) && next - now > CAT_LATER_S * 1000 ? next : undefined;
+  return Number.isFinite(next) && next - startMs > CAT_LATER_S * 1000 ? next : undefined;
 }
 
 // ---------- "Arrive by" mode ----------
@@ -529,7 +538,8 @@ const withTotal = (o) => ({ ...o, totalSeconds: Math.round(o.arriveSeconds - o.l
 
 // Tries every transfer stop in both directions. Free checks (UVA) run first,
 // so Google is only asked when a UVA half actually exists.
-async function planTransfers({ net, from, to, now, getCat }) {
+// start: seconds from now before you set off ("Leave at"; 0 = now).
+async function planTransfers({ net, from, to, now, getCat, start = 0 }) {
   const hubs = TRANSFER_HUBS
     .map((re) => net.liveStops.find((s) => re.test(s.name)))
     .filter(Boolean)
@@ -541,7 +551,7 @@ async function planTransfers({ net, from, to, now, getCat }) {
   // UVA bus to the hub, then CAT from the hub.
   async function uvaThenCat(hub) {
     if (metersBetween(from, hub) < 400) return null; // you're already at the hub: that's just CAT
-    const first = (await uvaOptions(net, from, hub, now)).options[0];
+    const first = (await uvaOptions(net, from, hub, now, start)).options[0];
     if (!first) return null;
     const atHub = first.totalSeconds; // seconds from now
     const second = await getCat(hub, to, now + (atHub + TRANSFER_BUFFER_S) * 1000);
@@ -554,8 +564,8 @@ async function planTransfers({ net, from, to, now, getCat }) {
   async function catThenUva(hub) {
     if (metersBetween(hub, to) < 400) return null; // the hub is the destination: that's just CAT
     // Free check first: does any UVA route go from the hub toward the destination at all?
-    if (!(await uvaOptions(net, hub, to, now)).options.length) return null;
-    const first = bestCat(await getCat(from, hub), now, 0);
+    if (!(await uvaOptions(net, hub, to, now, start)).options.length) return null;
+    const first = bestCat(await getCat(from, hub, start ? now + start * 1000 : undefined), now, start);
     if (!first) return null;
     const atHub = first.totalSeconds;
     const second = (await uvaOptions(net, hub, to, now, atHub + TRANSFER_BUFFER_S - CATCH_MARGIN_S)).options[0];

@@ -34,6 +34,14 @@ let walkLegsCount = 0; // ignore walking paths that arrive after another option 
 let refreshTimer = null;
 let tripCount = 0; // ignore answers to old trip requests that arrive late
 let arriveByMs = null; // "Arrive by" time (clock ms), or null for "Leave now"
+let leaveAtMs = null; // "Leave at" time (clock ms, later than now), or null
+// Stops on the way (multi-stop trips): [{ place, stay (minutes) }], in order, before the destination.
+// Kept only for this trip, on this phone.
+let viaStops = [];
+let viaPins = [];
+let multiArriveMs = null; // when the last Leave-now/Leave-at multi-stop plan gets you there (for the Arrive-by default)
+const MAX_STOPS = 3;
+const DEFAULT_STAY_MIN = 15;
 let arriveMode = false; // is the card currently showing arrive-by results?
 let lastTrip = null; // the latest /api/trip answer (for Share my ETA)
 let tappedBus = null; // the UVA option you tapped last (for Share my ETA)
@@ -95,6 +103,7 @@ export function openTripTo(place, { arriveBy = null, from = null, pickBest = fal
   }
   // Set before openPlace so the first lookup is already "Arrive by" (no wasted Leave-now lookup).
   arriveByMs = arriveBy && arriveBy > Date.now() + 60_000 ? arriveBy : null;
+  leaveAtMs = null;
   openPlace(place);
 }
 
@@ -224,16 +233,12 @@ async function loadTrip({ refit = true } = {}) {
     hideTripLine();
   }
 
-  const pt = (p) => `${p.lat.toFixed(6)},${p.lng.toFixed(6)}`;
   if (arriveByMs && arriveByMs < Date.now() - 60_000) arriveByMs = null; // that time has passed
-  const when = (arriveByMs ? `&arriveBy=${arriveByMs}` : '') + (prefer !== 'fastest' ? `&prefer=${prefer}` : '');
-  const url = `/api/trip?from=${pt(origin.location)}&to=${pt(destination.location)}${when}${ctx.demo ? '&demo=1' : ''}`;
-  const ask = async (extra = '') => {
-    const res = await fetch(url + extra);
-    const json = await res.json();
-    if (!res.ok) throw Object.assign(new Error(json.error || 'Trip failed'), { friendly: json.error });
-    return json;
-  };
+  if (leaveAtMs && leaveAtMs < Date.now() + 60_000) leaveAtMs = null; // that time has come: leave now
+  if (viaStops.length) return loadMultiTrip({ refit, myTrip });
+
+  const url = tripUrl(origin.location, destination.location, { arriveBy: arriveByMs, leaveAt: leaveAtMs });
+  const ask = (extra = '') => fetchTrip(url + extra);
 
   // A fresh trip: also ask for a QUICK answer (walk + UVA, no CAT) and show it first. CAT
   // options slide in when the full answer arrives (the server shares Google calls between them).
@@ -292,6 +297,295 @@ async function loadTrip({ refit = true } = {}) {
   scheduleRefresh();
 }
 
+// /api/trip address for one trip (or one leg of a multi-stop trip).
+function tripUrl(from, to, { arriveBy = null, leaveAt = null } = {}) {
+  const pt = (p) => `${p.lat.toFixed(6)},${p.lng.toFixed(6)}`;
+  const when = (arriveBy ? `&arriveBy=${arriveBy}` : leaveAt ? `&leaveAt=${leaveAt}` : '') + (prefer !== 'fastest' ? `&prefer=${prefer}` : '');
+  return `/api/trip?from=${pt(from)}&to=${pt(to)}${when}${ctx.demo ? '&demo=1' : ''}`;
+}
+
+async function fetchTrip(url) {
+  const res = await fetch(url);
+  const json = await res.json();
+  if (!res.ok) throw Object.assign(new Error(json.error || 'Trip failed'), { friendly: json.error });
+  // "Leave at": times are counted from now, so remember on each option how far ahead it starts.
+  for (const o of json.options || []) o.startSeconds = json.startSeconds || 0;
+  return json;
+}
+
+// ---------- Multi-stop trips ----------
+// Each leg is planned like a normal trip, using its best option (respects "Prefer"):
+//   Arrive by: from the END backwards. The last leg must arrive by your time; the leg before it
+//              must arrive by (leave the next stop by) − your stay there; and so on.
+//   Leave now / Leave at: forwards. Each leg leaves at (arrive at the stop) + your stay.
+
+async function loadMultiTrip({ refit, myTrip }) {
+  const points = [origin.location, ...viaStops.map((s) => s.place.location), destination.location];
+  const names = [origin.isGps ? 'Your location' : origin.name, ...viaStops.map((s) => s.place.name), destination.name];
+  const n = points.length - 1; // number of legs
+  drawViaPins();
+  if (refit) fitMap(points);
+  const stayMs = (k) => (k >= 1 ? viaStops[k - 1].stay * 60_000 : 0); // your stay at point k
+  const legs = new Array(n).fill(null);
+  let tooLate = false;
+  const progress = (done) => {
+    if (refit && myTrip === tripCount) showCard({ status: `Planning your trip (${done} of ${n} legs)…` });
+  };
+
+  try {
+    if (arriveByMs) {
+      let by = arriveByMs;
+      for (let k = n - 1; k >= 0; k--) {
+        progress(n - 1 - k);
+        if (by < Date.now() + 60_000) {
+          tooLate = true;
+          break;
+        }
+        const trip = await fetchTrip(tripUrl(points[k], points[k + 1], { arriveBy: by }));
+        if (myTrip !== tripCount) return;
+        legs[k] = trip;
+        const best = trip.options?.[0];
+        if (trip.tooLate || !best) {
+          tooLate = true;
+          break;
+        }
+        by = Date.now() + best.leaveBySeconds * 1000 - stayMs(k);
+      }
+    } else {
+      let at = leaveAtMs; // null = now
+      for (let k = 0; k < n; k++) {
+        progress(k);
+        const trip = await fetchTrip(tripUrl(points[k], points[k + 1], { leaveAt: at && at > Date.now() + 60_000 ? at : null }));
+        if (myTrip !== tripCount) return;
+        legs[k] = trip;
+        const best = trip.options?.[0];
+        if (!best) throw Object.assign(new Error('No way found'), { friendly: `Couldn’t find a way from ${names[k]} to ${names[k + 1]}.` });
+        if (k < n - 1) at = Date.now() + best.totalSeconds * 1000 + stayMs(k + 1);
+        else multiArriveMs = Date.now() + best.totalSeconds * 1000;
+      }
+    }
+  } catch (err) {
+    if (myTrip !== tripCount) return;
+    console.error(err);
+    showCard({ error: err.friendly || 'Trip times are unavailable right now.' });
+    scheduleRefresh();
+    return;
+  }
+  if (myTrip !== tripCount) return;
+  lastTrip = null; // (Share my ETA pre-fills only for one-leg trips)
+  showCard({ multi: { legs, names, points, tooLate } });
+  scheduleRefresh();
+}
+
+// Numbered pins for the stops on the way.
+function drawViaPins() {
+  for (const m of viaPins) m.map = null;
+  viaPins = viaStops.map((s, i) => {
+    const el = document.createElement('div');
+    el.className = 'via-pin';
+    el.textContent = String(i + 1);
+    return new ctx.AdvancedMarkerElement({ content: el, position: s.place.location, title: `Stop ${i + 1}: ${s.place.name}`, zIndex: 20, map: ctx.map });
+  });
+}
+
+function fillMulti(body, { legs, names, points, tooLate }) {
+  arriveMode = Boolean(arriveByMs);
+  const n = legs.length;
+  const best = (k) => legs[k]?.options?.[0];
+  // Clock (ms) when you'd arrive at the end of leg k / leave the start of leg k, using its best option.
+  const arriveMsOf = (k) => Date.now() + 1000 * (arriveMode ? best(k).arriveSeconds ?? best(k).totalSeconds : best(k).totalSeconds);
+  const leaveMsOf = (k) => Date.now() + 1000 * (arriveMode ? Math.max(0, best(k).leaveBySeconds) : best(k).startSeconds || 0);
+
+  if (tooLate) {
+    const msg = document.createElement('p');
+    msg.className = 'leave-banner late';
+    msg.textContent = `With your stops, even walking won’t get you to ${destination.name} by ${clockAt(arriveByMs)}.`;
+    const back = document.createElement('button');
+    back.type = 'button';
+    back.className = 'link-button';
+    back.textContent = 'Plan it leaving now';
+    back.addEventListener('click', () => {
+      arriveByMs = null;
+      loadTrip();
+    });
+    body.append(msg, back, stopsHint());
+    return;
+  }
+
+  const banner = document.createElement('p');
+  banner.className = 'leave-banner';
+  if (arriveMode) {
+    banner.textContent = leaveBannerText(best(0).leaveBySeconds, arriveByMs);
+  } else {
+    banner.textContent = `🏁 Get to ${destination.name} around ${clockAt(arriveMsOf(n - 1))}`;
+  }
+  body.append(banner);
+
+  for (let k = 0; k < n; k++) {
+    const leg = legs[k];
+    const section = document.createElement('section');
+    section.className = 'leg';
+    const h = document.createElement('h3');
+    h.textContent = `${k + 1}. ${names[k]} → ${names[k + 1]}`;
+    const when = document.createElement('p');
+    when.className = 'leg-when';
+    when.textContent = arriveMode
+      ? `Leave by ${clockAt(leaveMsOf(k))} · arrive ${clockAt(arriveMsOf(k))}`
+      : `Leave ${k === 0 && !leaveAtMs ? 'now' : `at ${clockAt(leaveMsOf(k))}`} · arrive ~${clockAt(arriveMsOf(k))}`;
+    section.append(h, when);
+
+    const ends = { from: points[k], to: points[k + 1] };
+    const draw = { walk: walkOption, bus: busOption, cat: catOption, transfer: transferOption };
+    const opts = leg.options.filter((o) => draw[o.type]);
+    const add = (parent, o, i) => {
+      try {
+        parent.append(draw[o.type](o, i === 0, ends));
+      } catch (err) {
+        console.error('Could not show a trip option', o, err);
+      }
+    };
+    if (opts[0]) add(section, opts[0], 0);
+    if (opts.length > 1) {
+      const more = document.createElement('details');
+      more.className = 'leg-more';
+      const sum = document.createElement('summary');
+      sum.textContent = `Other ways (${opts.length - 1})`;
+      more.append(sum);
+      opts.slice(1).forEach((o, i) => add(more, o, i + 1));
+      section.append(more);
+    }
+    if (leg.catStatus === 'limit') section.append(noteEl('CAT times are resting for today.'));
+    body.append(section);
+
+    // Between legs: your time at the stop.
+    if (k < n - 1) {
+      const stay = viaStops[k].stay;
+      const at = document.createElement('p');
+      at.className = 'leg-stay';
+      at.textContent = arriveMode
+        ? `📍 At ${names[k + 1]}: get there ${clockAt(arriveMsOf(k))}, leave by ${clockAt(leaveMsOf(k + 1))}`
+        : `📍 At ${names[k + 1]}: get there ~${clockAt(arriveMsOf(k))}, stay ${stay} min, leave ~${clockAt(leaveMsOf(k + 1))}`;
+      body.append(at);
+    }
+  }
+  body.append(stopsHint());
+}
+
+// Small print under a multi-stop plan.
+function stopsHint() {
+  return noteEl('Each leg uses its best option. Times refresh every 30 s while this card is open.');
+}
+
+function noteEl(text) {
+  const note = document.createElement('p');
+  note.className = 'card-note';
+  note.textContent = text;
+  return note;
+}
+
+// "Stops: 1. Grit Coffee · stay [15] min ✕" + "+ Add a stop"
+function stopsRow() {
+  const box = document.createElement('div');
+  box.className = 'card-stops';
+  viaStops.forEach((s, i) => {
+    const row = document.createElement('div');
+    row.className = 'via-row';
+    const num = document.createElement('span');
+    num.className = 'via-num';
+    num.textContent = String(i + 1);
+    num.setAttribute('aria-hidden', 'true');
+    const name = document.createElement('span');
+    name.className = 'via-name';
+    name.textContent = s.place.name;
+    const stay = document.createElement('label');
+    stay.className = 'via-stay';
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.min = '0';
+    input.max = '240';
+    input.step = '5';
+    input.inputMode = 'numeric';
+    input.value = String(s.stay);
+    input.setAttribute('aria-label', `Minutes at ${s.place.name}`);
+    input.addEventListener('change', () => {
+      const v = Math.round(Number(input.value));
+      s.stay = Number.isFinite(v) ? Math.min(240, Math.max(0, v)) : DEFAULT_STAY_MIN;
+      loadTrip({ refit: false });
+    });
+    stay.append('stay ', input, ' min');
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'via-remove';
+    remove.textContent = '✕';
+    remove.setAttribute('aria-label', `Remove stop ${s.place.name}`);
+    remove.addEventListener('click', () => {
+      viaStops.splice(i, 1);
+      drawViaPins();
+      hideTripLine();
+      loadTrip();
+    });
+    row.append(num, name, stay, remove);
+    box.append(row);
+  });
+  if (viaStops.length < MAX_STOPS) {
+    const add = document.createElement('button');
+    add.type = 'button';
+    add.className = 'link-button';
+    add.textContent = viaStops.length ? '+ Add another stop' : '+ Add a stop';
+    add.addEventListener('click', askForStop);
+    box.append(add);
+  }
+  return box;
+}
+
+// A search box in the card for a stop on the way (added just before the destination).
+function askForStop() {
+  clearTimeout(refreshTimer);
+  tripCount++; // ignore trip answers still on their way
+  showCard({ status: '' });
+  const body = cardEl.querySelector('.card-body');
+  body.replaceChildren();
+  const why = document.createElement('p');
+  why.className = 'card-note';
+  why.textContent = `Where do you want to stop on the way to ${destination.name}?`;
+  const stopInput = document.createElement('input');
+  stopInput.type = 'search';
+  stopInput.className = 'start-input';
+  stopInput.placeholder = 'Stop at… e.g. Grit Coffee';
+  stopInput.setAttribute('aria-label', 'Stop on the way');
+  stopInput.enterKeyHint = 'search';
+  stopInput.autocomplete = 'off';
+  stopInput.spellcheck = false;
+  const stopList = document.createElement('ul');
+  stopList.id = 'stop-suggestions';
+  stopList.className = 'suggestions inline';
+  stopList.setAttribute('role', 'listbox');
+  stopList.setAttribute('aria-label', 'Stop suggestions');
+  stopList.hidden = true;
+  const cancel = document.createElement('button');
+  cancel.type = 'button';
+  cancel.className = 'link-button';
+  cancel.textContent = 'Cancel';
+  cancel.addEventListener('click', () => loadTrip());
+  body.append(why, stopInput, stopList, cancel);
+  attachAutocomplete({
+    input: stopInput,
+    listEl: stopList,
+    onPick: (place) => {
+      if (!place.location) return;
+      viaStops.push({ place: { id: place.id, name: place.name, location: place.location }, stay: DEFAULT_STAY_MIN });
+      hideTripLine();
+      ctx.unfocusRoute();
+      loadTrip();
+    },
+    onError: (msg) => {
+      stopInput.value = '';
+      stopInput.placeholder = msg;
+    },
+  });
+  stopInput.focus();
+}
+
 function scheduleRefresh() {
   clearTimeout(refreshTimer);
   refreshTimer = setTimeout(() => {
@@ -316,7 +610,7 @@ function fitMap(points) {
 
 // ---------- The card at the bottom ----------
 
-function showCard({ status, error, trip }) {
+function showCard({ status, error, trip, multi }) {
   cardEl.replaceChildren();
 
   // The title and ✕ stay pinned at the top while the card scrolls.
@@ -341,7 +635,7 @@ function showCard({ status, error, trip }) {
   });
   const summary = document.createElement('p');
   summary.className = 'card-summary';
-  summary.textContent = status || error || (trip ? tripSummary(trip) : '');
+  summary.textContent = status || error || (trip ? tripSummary(trip) : multi ? multiSummary(multi) : '');
   head.append(summary, min, close);
   cardEl.append(head);
 
@@ -390,7 +684,7 @@ function showCard({ status, error, trip }) {
     }
   }
 
-  if (origin) cardEl.append(fromRow(), whenRow(), preferRow());
+  if (origin) cardEl.append(fromRow(), stopsRow(), whenRow(), preferRow());
 
   const body = document.createElement('div');
   body.className = 'card-body';
@@ -398,6 +692,7 @@ function showCard({ status, error, trip }) {
   if (status) body.textContent = status;
   else if (error) body.textContent = error;
   else if (trip) fillOptions(body, trip);
+  else if (multi) fillMulti(body, multi);
   cardEl.append(body);
 
   cardEl.hidden = false;
@@ -412,6 +707,16 @@ function tripSummary(trip) {
   if (!o) return '';
   const name = o.type === 'walk' ? '🚶 Walk' : `🚌 ${optionName(o).replace(/^the /, '')}`;
   return `${name} · ${arriveAt(o.totalSeconds, o).textContent}`;
+}
+
+// One line for a shrunk multi-stop card: "2 stops · leave by 3:15 PM" / "2 stops · arrive ~4:05 PM".
+function multiSummary({ legs, tooLate }) {
+  const count = `${legs.length - 1} stop${legs.length > 2 ? 's' : ''}`;
+  if (tooLate) return `${count} · too late`;
+  const first = legs[0]?.options?.[0];
+  const last = legs.at(-1)?.options?.[0];
+  if (arriveByMs && first) return `${count} · leave by ${clock(Math.max(0, first.leaveBySeconds))}`;
+  return last ? `${count} · arrive ~${clock(last.totalSeconds)}` : count;
 }
 
 function applyMinimized() {
@@ -450,7 +755,7 @@ export function afterPopupClosed() {
   refitTrip();
 }
 
-// "When: Leave now | Arrive by [9:30]"
+// "When: Leave now | Leave at | Arrive by [9:30]"
 function whenRow() {
   const row = document.createElement('div');
   row.className = 'when-row';
@@ -459,26 +764,40 @@ function whenRow() {
 
   const label = document.createElement('span');
   label.textContent = 'When:';
-  const now = segButton('Leave now', !arriveByMs, () => {
+  const now = segButton('Leave now', !arriveByMs && !leaveAtMs, () => {
     arriveByMs = null;
+    leaveAtMs = null;
+    loadTrip();
+  });
+  const at = segButton('Leave at', Boolean(leaveAtMs), () => {
+    arriveByMs = null;
+    if (!leaveAtMs) leaveAtMs = defaultLater();
     loadTrip();
   });
   const by = segButton('Arrive by', Boolean(arriveByMs), () => {
-    if (!arriveByMs) arriveByMs = defaultArriveBy();
+    leaveAtMs = null;
+    // With stops: 10 min after the plan you're looking at would get you there (or 30 min + your stays).
+    if (!arriveByMs) {
+      arriveByMs = viaStops.length && multiArriveMs > Date.now()
+        ? defaultLater(Math.round((multiArriveMs - Date.now()) / 60_000) - 20)
+        : defaultLater(viaStops.reduce((sum, s) => sum + s.stay, 0));
+    }
     loadTrip();
   });
-  row.append(label, now, by);
+  row.append(label, now, at, by);
 
-  if (arriveByMs) {
+  const chosen = arriveByMs || leaveAtMs;
+  if (chosen) {
     const time = document.createElement('input');
     time.type = 'time';
     time.className = 'when-time';
-    time.setAttribute('aria-label', 'Arrive by time');
-    const d = new Date(arriveByMs);
+    time.setAttribute('aria-label', arriveByMs ? 'Arrive by time' : 'Leave at time');
+    const d = new Date(chosen);
     time.value = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
     time.addEventListener('change', () => {
       if (!time.value) return;
-      arriveByMs = nextTimeAt(time.value);
+      if (arriveByMs) arriveByMs = nextTimeAt(time.value);
+      else leaveAtMs = nextTimeAt(time.value);
       loadTrip();
     });
     row.append(time);
@@ -530,9 +849,9 @@ function segButton(text, pressed, onClick) {
   return btn;
 }
 
-// 30+ minutes from now, rounded up to the next 5 minutes.
-function defaultArriveBy() {
-  const d = new Date(Date.now() + 30 * 60_000);
+// 30+ minutes from now (plus extraMin), rounded up to the next 5 minutes.
+function defaultLater(extraMin = 0) {
+  const d = new Date(Date.now() + (30 + extraMin) * 60_000);
   d.setMinutes(Math.ceil(d.getMinutes() / 5) * 5, 0, 0);
   return d.getTime();
 }
@@ -643,15 +962,11 @@ function fillOptions(body, trip) {
     const top = options[0];
     const banner = document.createElement('p');
     banner.className = 'leave-banner';
-    banner.textContent = top.leaveBySeconds <= 60
-      ? `⏰ Leave now to arrive by ${clockAt(trip.arriveBy)}`
-      : top.leaveBySeconds > 3 * 3600
-        ? `⏰ Leave by ${clock(top.leaveBySeconds)}`
-        : `⏰ Leave in ${mins(top.leaveBySeconds)} (by ${clock(top.leaveBySeconds)})`;
+    banner.textContent = leaveBannerText(top.leaveBySeconds, trip.arriveBy);
     body.append(banner);
   }
 
-  if (!arriveMode && walk && walk.totalSeconds < 120) {
+  if (!arriveMode && walk && dur(walk) < 120) {
     body.textContent = 'You’re basically there already! 🎉';
     return;
   }
@@ -668,7 +983,7 @@ function fillOptions(body, trip) {
   // update, when the server is newer than the page), and never let one bad option blank the list.
   options.filter((o) => draw[o.type]).forEach((o, i) => {
     try {
-      body.append(draw[o.type](o, i === 0));
+      body.append(draw[o.type](o, i === 0, { from: origin.location, to: destination.location }));
     } catch (err) {
       console.error('Could not show a trip option', o, err);
     }
@@ -713,6 +1028,15 @@ function fillOptions(body, trip) {
     note.textContent = trip.catStatus === 'limit' ? 'CAT times are resting for today.' : 'CAT times are unavailable right now.';
     body.append(note);
   }
+}
+
+// "⏰ Leave in 8 min (by 3:15 PM)"
+function leaveBannerText(leaveBySeconds, arriveBy) {
+  return leaveBySeconds <= 60
+    ? `⏰ Leave now to arrive by ${clockAt(arriveBy)}`
+    : leaveBySeconds > 3 * 3600
+      ? `⏰ Leave by ${clock(leaveBySeconds)}`
+      : `⏰ Leave in ${mins(leaveBySeconds)} (by ${clock(leaveBySeconds)})`;
 }
 
 // Saving less than this isn't worth the bus: the verdict says to walk.
@@ -760,7 +1084,7 @@ function verdictLine(trip, walk) {
     } else if (arriveMode) {
       text = `🚌 Take ${optionName(best)}: you can leave ${mins(gain)} later than walking`;
     } else {
-      const firstWait = best.type === 'transfer' ? null : best.waitSeconds;
+      const firstWait = best.type === 'transfer' || best.startSeconds ? null : best.waitSeconds;
       const hurry = firstWait !== null && firstWait !== undefined && firstWait < 2 * 60 ? ' Head to the stop now.' : '';
       text = `🚌 Take ${optionName(best)}: saves ${mins(gain)} over walking.${hurry}`;
     }
@@ -782,7 +1106,7 @@ export function optionName(o) {
   return 'the bus';
 }
 
-function busOption(o, fastest) {
+function busOption(o, fastest, ends) {
   const btn = optionButton(fastest);
 
   const top = document.createElement('div');
@@ -799,14 +1123,16 @@ function busOption(o, fastest) {
   steps.className = 'option-steps';
   const ride = `${o.rideEstimated ? 'about ' : ''}${mins(o.rideSeconds)} ride`;
   if (arriveMode && o.estimated) {
-    steps.textContent = `${arrivePrefix(o)}about ${mins(o.totalSeconds)} · walk ${mins(o.walkToStopSeconds)} → bus every ~${mins(o.headwaySeconds)} → ${ride} → walk ${mins(o.walkFromStopSeconds)} (estimate: buses that far ahead aren’t live yet)`;
+    steps.textContent = `${arrivePrefix(o)}about ${mins(dur(o))} · walk ${mins(o.walkToStopSeconds)} → bus every ~${mins(o.headwaySeconds)} → ${ride} → walk ${mins(o.walkFromStopSeconds)} (estimate: buses that far ahead aren’t live yet)`;
   } else if (arriveMode) {
     steps.textContent = `${arrivePrefix(o)}walk ${mins(o.walkToStopSeconds)} → bus at ${clock(o.busInSeconds)} → ${ride} → walk ${mins(o.walkFromStopSeconds)}`;
   } else if (o.estimated) {
     // No live time from TransLoc yet (e.g. bus waiting at the start of its route): worst-case estimate.
-    steps.textContent = `about ${mins(o.totalSeconds)} total · walk ${mins(o.walkToStopSeconds)} → bus every ~${mins(o.headwaySeconds)} (no live time yet) → ${ride} → walk ${mins(o.walkFromStopSeconds)}`;
+    const why = o.startSeconds ? 'estimate: buses that far ahead aren’t live yet' : 'no live time yet';
+    steps.textContent = `about ${mins(dur(o))} total · walk ${mins(o.walkToStopSeconds)} → bus every ~${mins(o.headwaySeconds)} (${why}) → ${ride} → walk ${mins(o.walkFromStopSeconds)}`;
   } else {
-    steps.textContent = `${mins(o.totalSeconds)} total · walk ${mins(o.walkToStopSeconds)} → bus in ${mins(o.waitSeconds + o.walkToStopSeconds)} → ${ride} → walk ${mins(o.walkFromStopSeconds)}`;
+    const busWhen = o.startSeconds ? `bus at ${clock(o.busInSeconds)}` : `bus in ${mins(o.waitSeconds + o.walkToStopSeconds)}`;
+    steps.textContent = `${mins(dur(o))} total · walk ${mins(o.walkToStopSeconds)} → ${busWhen} → ${ride} → walk ${mins(o.walkFromStopSeconds)}`;
   }
 
   const where = document.createElement('div');
@@ -832,22 +1158,22 @@ function busOption(o, fastest) {
   }
   btn.setAttribute(
     'aria-label',
-    `${o.route.name}, ${mins(o.totalSeconds)} total. Walk ${mins(o.walkToStopSeconds)} to ${o.board.name}, ` +
+    `${o.route.name}, ${mins(dur(o))} total. Walk ${mins(o.walkToStopSeconds)} to ${o.board.name}, ` +
       `bus comes in ${mins(o.waitSeconds + o.walkToStopSeconds)}, ${ride} to ${o.alight.name}, then walk ${mins(o.walkFromStopSeconds)}. Show the stop.`,
   );
   btn.addEventListener('click', () => {
     tappedBus = o;
     hideTripLine();
-    showWalkLegs([[origin.location, o.board], [o.alight, destination.location]]);
+    showWalkLegs([[ends.from, o.board], [o.alight, ends.to]]);
     ctx.focusRoute(o.route.id); // show just this route's line, stops and buses
-    fitMap([origin.location, o.board, o.alight, destination.location]);
+    fitMap([ends.from, o.board, o.alight, ends.to]);
     if (!quietPick) google.maps.event.addListenerOnce(ctx.map, 'idle', () => ctx.openStopById(o.board.id));
   });
   return btn;
 }
 
 // A CAT (city bus) option. Times are from CAT's schedule (via Google), not live.
-function catOption(o, fastest) {
+function catOption(o, fastest, ends) {
   const btn = optionButton(fastest);
   const lineNames = o.lines.map((l) => `Route ${l.name}`).join(' then ');
 
@@ -871,7 +1197,7 @@ function catOption(o, fastest) {
   const steps = document.createElement('div');
   steps.className = 'option-steps';
   const busAt = clock(o.busInSeconds ?? o.walkToStopSeconds + o.waitSeconds);
-  steps.textContent = `${arriveMode ? arrivePrefix(o) : `${mins(o.totalSeconds)} total · `}walk ${mins(o.walkToStopSeconds)} → bus at ${busAt} (scheduled) → ${mins(o.rideSeconds)} ride → walk ${mins(o.walkFromStopSeconds)}`;
+  steps.textContent = `${arriveMode ? arrivePrefix(o) : `${mins(dur(o))} total · `}walk ${mins(o.walkToStopSeconds)} → bus at ${busAt} (scheduled) → ${mins(o.rideSeconds)} ride → walk ${mins(o.walkFromStopSeconds)}`;
 
   const where = document.createElement('div');
   where.className = 'option-where';
@@ -880,14 +1206,14 @@ function catOption(o, fastest) {
   btn.append(top, steps, where);
   btn.setAttribute(
     'aria-label',
-    `CAT ${lineNames}, free, ${mins(o.totalSeconds)} total. Walk ${mins(o.walkToStopSeconds)} to ${o.board.name}, ` +
+    `CAT ${lineNames}, free, ${mins(dur(o))} total. Walk ${mins(o.walkToStopSeconds)} to ${o.board.name}, ` +
       `scheduled bus at ${busAt}, ${mins(o.rideSeconds)} ride to ${o.alight.name}, then walk ${mins(o.walkFromStopSeconds)}. Show the route.`,
   );
   btn.addEventListener('click', () => {
     ctx.focusNone(); // just this CAT trip on the map, no UVA routes
     showTripLine(o.polyline, o.lines[0].color);
-    showWalkLegs([[origin.location, o.board], [o.alight, destination.location]]);
-    const pts = [origin.location, destination.location];
+    showWalkLegs([[ends.from, o.board], [o.alight, ends.to]]);
+    const pts = [ends.from, ends.to];
     for (const stop of [o.board, o.alight]) if (Number.isFinite(stop.lat)) pts.push(stop);
     fitMap(pts);
     if (!Number.isFinite(o.board.lat)) return;
@@ -948,7 +1274,7 @@ function catStopPopup(o, busAt, heading = 'Get on here (CAT)') {
 }
 
 // UVA bus + CAT bus in one trip (or CAT then UVA), changing at a transfer stop.
-function transferOption(o, fastest) {
+function transferOption(o, fastest, ends) {
   const btn = optionButton(fastest);
   const { uva, cat } = o;
   const catName = cat.lines.map((l) => l.name).join(' → ');
@@ -979,8 +1305,8 @@ function transferOption(o, fastest) {
   // When the UVA bus is: "in 4 min" (now), "at 9:15" (arrive by), or "every ~8 min" (estimate).
   const uvaWhen = uva.busInSeconds === undefined || (uva.estimated && !arriveMode)
     ? `every ~${mins(uva.headwaySeconds)}${uva.estimated && !arriveMode ? ' (no live time yet)' : ''}`
-    : arriveMode ? `at ${clock(uva.busInSeconds)}` : `in ${mins(uva.busInSeconds)}`;
-  const lead = arriveMode ? arrivePrefix(o) : `${mins(o.totalSeconds)} total · `;
+    : arriveMode || o.startSeconds ? `at ${clock(uva.busInSeconds)}` : `in ${mins(uva.busInSeconds)}`;
+  const lead = arriveMode ? arrivePrefix(o) : `${mins(dur(o))} total · `;
   const change = `change: walk ${mins(uvaFirst ? uva.walkFromStopSeconds + cat.walkToStopSeconds : cat.walkFromStopSeconds + uva.walkToStopSeconds)}, wait ${mins(o.changeWaitSeconds)}`;
   const steps = document.createElement('div');
   steps.className = 'option-steps';
@@ -995,15 +1321,15 @@ function transferOption(o, fastest) {
     : `Get on at ${cat.board.name} · off at ${cat.alight.name} · UVA from ${uva.board.name} · off at ${uva.alight.name}`;
 
   btn.append(top, steps, where);
-  btn.setAttribute('aria-label', `Transfer trip, ${mins(o.totalSeconds)} total. ${steps.textContent}. ${where.textContent}. Show it on the map.`);
+  btn.setAttribute('aria-label', `Transfer trip, ${mins(dur(o))} total. ${steps.textContent}. ${where.textContent}. Show it on the map.`);
 
   btn.addEventListener('click', () => {
     ctx.focusRoute(uva.route.id); // show just the UVA route used
     showTripLine(cat.polyline, cat.lines[0].color);
     showWalkLegs(uvaFirst
-      ? [[origin.location, uva.board], [cat.alight, destination.location]]
-      : [[origin.location, cat.board], [uva.alight, destination.location]]);
-    const pts = [origin.location, destination.location, uva.board, uva.alight];
+      ? [[ends.from, uva.board], [cat.alight, ends.to]]
+      : [[ends.from, cat.board], [uva.alight, ends.to]]);
+    const pts = [ends.from, ends.to, uva.board, uva.alight];
     for (const stop of [cat.board, cat.alight]) if (Number.isFinite(stop.lat)) pts.push(stop);
     fitMap(pts);
 
@@ -1105,7 +1431,7 @@ function readableOn(hex) {
   return 0.299 * r + 0.587 * g + 0.114 * b > 160 ? '#232d4b' : '#ffffff';
 }
 
-function walkOption(o, fastest) {
+function walkOption(o, fastest, ends) {
   const btn = optionButton(fastest);
   const top = document.createElement('div');
   top.className = 'option-top';
@@ -1120,12 +1446,12 @@ function walkOption(o, fastest) {
 
   const steps = document.createElement('div');
   steps.className = 'option-steps';
-  steps.textContent = `${arrivePrefix(o)}${o.estimated ? 'about ' : ''}${mins(o.totalSeconds)} the whole way`;
+  steps.textContent = `${arrivePrefix(o)}${o.estimated ? 'about ' : ''}${mins(dur(o))} the whole way`;
   btn.append(top, steps);
   btn.addEventListener('click', () => {
     showWalkLine(o);
     ctx.focusNone(); // just the walking path on the map
-    fitMap([origin.location, destination.location]);
+    fitMap([ends.from, ends.to]);
   });
   return btn;
 }
@@ -1178,6 +1504,9 @@ function dayClock(ms) {
 // "9:42 AM", this many seconds from now.
 const clock = (secondsFromNow) => clockAt(Date.now() + secondsFromNow * 1000);
 
+// How long a trip takes, door to door ("Leave at" options are counted from now, so take off the wait to start).
+const dur = (o) => o.totalSeconds - (o.startSeconds || 0);
+
 const mins = (seconds) => {
   if (seconds < 60) return '<1 min';
   const total = Math.round(seconds / 60);
@@ -1197,7 +1526,7 @@ function metersBetween(a, b) {
 // Share my ETA: where you'll get off this route, from the open trip card (or null).
 // → { stopId, destName (null if the destination IS the stop), walkAfterS }
 export function tripPlanFor(routeId) {
-  if (!destination || !lastTrip) return null;
+  if (!destination || !lastTrip || viaStops.length) return null;
   const o = tappedBus?.route.id === routeId
     ? tappedBus
     : (lastTrip.options || []).find((x) => x.type === 'bus' && x.route.id === routeId);
@@ -1226,6 +1555,11 @@ function clearAll() {
   autoPick = false;
   lastFit = null;
   arriveByMs = null;
+  leaveAtMs = null;
+  viaStops = [];
+  multiArriveMs = null;
+  for (const m of viaPins) m.map = null;
+  viaPins = [];
   minimized = false;
   autoMinimized = false;
   // Keep a typed starting place for the next search, but re-check GPS each time.

@@ -605,10 +605,18 @@ app.get('/api/trip', async (req, res) => {
       return res.status(400).json({ error: 'Pick an arrival time within the next 24 hours.' });
     }
   }
+  // Optional "leave at" time (ms), within the next 24 hours (ignored with arriveBy).
+  let leaveAtMs;
+  if (req.query.leaveAt && !arriveByMs) {
+    leaveAtMs = Number(req.query.leaveAt);
+    if (!Number.isFinite(leaveAtMs) || leaveAtMs < Date.now() - 60_000 || leaveAtMs > Date.now() + 24 * 3600_000) {
+      return res.status(400).json({ error: 'Pick a leaving time within the next 24 hours.' });
+    }
+  }
 
   try {
     const prefer = ['fastest', 'walk', 'transfers'].includes(req.query.prefer) ? req.query.prefer : 'fastest';
-    res.json(await computeTrip({ from, to, arriveByMs, prefer, isDemo: wantsDemo(req), quick: req.query.quick === '1' }));
+    res.json(await computeTrip({ from, to, arriveByMs, leaveAtMs, prefer, isDemo: wantsDemo(req), quick: req.query.quick === '1' }));
   } catch (err) {
     console.error('[trip]', err.message);
     res.status(502).json({ error: 'Trip times are unavailable right now.' });
@@ -618,7 +626,7 @@ app.get('/api/trip', async (req, res) => {
 // Trip options from a to b (also used by leave-now reminders, server/reminders.js).
 // quick: skip CAT + transfers (catStatus 'later'), so the phone can show walk + UVA first
 // while the full answer (asked at the same time) waits for Google's CAT times.
-async function computeTrip({ from, to, arriveByMs, prefer = 'fastest', isDemo = false, quick = false }) {
+async function computeTrip({ from, to, arriveByMs, leaveAtMs, prefer = 'fastest', isDemo = false, quick = false }) {
   // The whole-way walking time is the only Google call (cached). Falls back to a free estimate.
   const getDirectWalk = async () => {
     try {
@@ -654,7 +662,7 @@ async function computeTrip({ from, to, arriveByMs, prefer = 'fastest', isDemo = 
     ({ list: routesList, stops: stopsList } = await getRoutes());
     arrivalsFor = getArrivals;
   }
-  return planTrip({ from, to, routes: routesList, stops: stopsList, getArrivals: arrivalsFor, getDirectWalk, getCat, arriveByMs, prefer });
+  return planTrip({ from, to, routes: routesList, stops: stopsList, getArrivals: arrivalsFor, getDirectWalk, getCat, arriveByMs, leaveAtMs, prefer });
 }
 
 // Leave-now reminders: checks every minute (server/reminders.js).
